@@ -1,0 +1,74 @@
+# Ubiquiti UniFi access points (tested target: UAP-U6+).
+# Detected by probing the UniFi AP MIB rather than sysObjectID, because UniFi APs may report
+# the generic net-snmp Linux sysObjectID.
+#
+# OIDs are from UBNT-UniFi-MIB (enterprise 41112, subtree 1.6). Not yet checked against a walk
+# from the UAP-U6+; entries are marked unverified until then.
+name: ubiquiti-unifi-ap
+description: Ubiquiti UniFi access points (UBNT-UniFi-MIB radios, SSIDs, clients)
+extends: ubiquiti-unifi
+priority: 60
+match:
+  probe_oid: 1.3.6.1.4.1.41112.1.6
+
+info:
+  - name: model
+    oid: 1.3.6.1.4.1.41112.1.6.3.3.0    # unifiApSystemModel
+    unverified: true
+  - name: firmware
+    oid: 1.3.6.1.4.1.41112.1.6.3.6.0    # unifiApSystemVersion
+    unverified: true
+
+tables:
+  # unifiVapTable: one row per SSID per radio.
+  - name: unifi_vap
+    oid: 1.3.6.1.4.1.41112.1.6.1.2.1
+    unverified: true
+    labels:
+      - name: ssid
+        column: "6"                     # unifiVapEssId
+      - name: radio
+        column: "9"                     # unifiVapRadio (ng / na / 6e)
+      - name: vap
+        column: "7"                     # unifiVapName (interface name)
+    metrics:
+      - name: wifi_clients
+        column: "8"                     # unifiVapNumStations
+      - name: wifi_channel
+        column: "4"                     # unifiVapChannel
+      - name: wifi_rx_bytes
+        column: "10"                    # unifiVapRxBytes
+        type: counter
+        unit: bytes
+      - name: wifi_tx_bytes
+        column: "16"                    # unifiVapTxBytes
+        type: counter
+        unit: bytes
+      - name: wifi_tx_retries
+        column: "20"                    # unifiVapTxRetries
+        type: counter
+      - name: wifi_tx_power_dbm
+        column: "21"                    # unifiVapTxPower
+        unit: dBm
+    aggregates:
+      - name: wifi_clients_total
+        metric: wifi_clients
+        func: sum
+
+  # unifiRadioTable: channel utilisation per radio (percent).
+  - name: unifi_radio
+    oid: 1.3.6.1.4.1.41112.1.6.1.1.1
+    unverified: true
+    labels:
+      - name: radio
+        column: "3"                     # unifiRadioRadio
+    metrics:
+      - name: wifi_channel_util_percent
+        column: "6"                     # unifiRadioCuTotal
+        unit: percent
+      - name: wifi_channel_util_self_rx_percent
+        column: "7"
+        unit: percent
+      - name: wifi_channel_util_self_tx_percent
+        column: "8"
+        unit: percent

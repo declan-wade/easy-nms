@@ -1,0 +1,6 @@
+.git
+web/node_modules
+web/dist/assets
+data
+*.db
+enc_key.txt

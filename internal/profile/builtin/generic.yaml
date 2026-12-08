@@ -1,0 +1,78 @@
+# Generic profile: applies to every device. Written from the RFC MIBs (SNMPv2-MIB, IF-MIB,
+# HOST-RESOURCES-MIB RFC 2790, ENTITY-MIB RFC 6933, ENTITY-SENSOR-MIB RFC 3433).
+# Interfaces (IF-MIB ifTable/ifXTable) are collected by built-in code, not listed here.
+name: generic
+description: Standard MIB-II, IF-MIB, HOST-RESOURCES-MIB and ENTITY-SENSOR-MIB
+priority: 0
+interfaces: true
+
+info:
+  - name: serial
+    oid: 1.3.6.1.2.1.47.1.1.1.1.11.1    # entPhysicalSerialNum of the first entity
+  - name: model
+    oid: 1.3.6.1.2.1.47.1.1.1.1.13.1    # entPhysicalModelName
+  - name: firmware
+    oid: 1.3.6.1.2.1.47.1.1.1.1.10.1    # entPhysicalSoftwareRev
+
+scalars:
+  - name: hr_processes
+    oid: 1.3.6.1.2.1.25.1.6.0           # hrSystemProcesses
+    help: Running processes
+
+tables:
+  # hrProcessorLoad: average CPU load per core over the last minute (percent).
+  - name: cpu
+    oid: 1.3.6.1.2.1.25.3.3.1
+    labels:
+      - name: cpu
+        index: true
+    metrics:
+      - name: cpu_core_percent
+        column: "2"
+        unit: percent
+    aggregates:
+      - name: cpu_percent
+        metric: cpu_core_percent
+        func: avg
+        unit: percent
+    drop_rows: true
+
+  # hrStorageTable: memory, swap and file systems.
+  - name: storage
+    oid: 1.3.6.1.2.1.25.2.3.1
+    labels:
+      - name: storage
+        column: "3"                     # hrStorageDescr
+      - name: type
+        column: "2"                     # hrStorageType (OID)
+        hidden: true
+    filters:
+      # Keep RAM, fixed disks, flash and network disks; drop virtual memory, "available memory" and the like.
+      - label: type
+        regex: '^1\.3\.6\.1\.2\.1\.25\.2\.1\.(2|4|9|10)$'
+      # Skip virtual/pseudo file systems that clutter Linux boxes.
+      - label: storage
+        regex: '^(/proc|/sys|/dev|/run|/snap|/var/lib/docker|/boot/efi$|Shared memory|Cached memory|Memory buffers)'
+        exclude: true
+    metrics:
+      - name: storage_size_bytes
+        column: "5"
+        multiply_by_column: "4"
+        unit: bytes
+      - name: storage_used_bytes
+        column: "6"
+        multiply_by_column: "4"
+        unit: bytes
+
+  # ENTITY-SENSOR-MIB entPhySensorValue, labelled with entPhysicalName.
+  # Value needs entPhySensorScale/Precision for exact units; MVP reports the raw value.
+  - name: entity_sensors
+    oid: 1.3.6.1.2.1.99.1.1.1
+    labels:
+      - name: sensor
+        oid: 1.3.6.1.2.1.47.1.1.1.1.7   # entPhysicalName
+      - name: sensor_type
+        column: "1"                     # entPhySensorType enum
+    metrics:
+      - name: sensor_value
+        column: "4"

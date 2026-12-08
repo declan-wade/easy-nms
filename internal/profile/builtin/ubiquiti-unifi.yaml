@@ -1,0 +1,14 @@
+# Ubiquiti UniFi gear (gateways such as UCG-Max, switches such as USW-Flex-2.5G-5).
+# UniFi OS runs net-snmp, so memory, load, storage and temperatures come from net-snmp.
+#
+# UNVERIFIED: match rules are a guess until real walks from the UCG-Max and USW-Flex-2.5G-5
+# arrive. Check with: easy-nms profile-check --walk <file>
+name: ubiquiti-unifi
+description: Ubiquiti UniFi gateways and switches (UniFi OS / net-snmp)
+extends: net-snmp
+priority: 50
+match:
+  sys_object_id:
+    - 1.3.6.1.4.1.41112                 # ubnt enterprise
+  sys_descr:
+    - '(?i)\bubnt\b|unifi|\bUCG\b|UCG-|USW-|UDM|UXG|UDR|UCK'
