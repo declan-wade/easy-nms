@@ -31,7 +31,7 @@ export function Settings() {
           {visible.map((s) => (
             <NavLink
               key={s.to}
-              to={s.to}
+              to={`/settings/${s.to}`}
               className={({ isActive }) =>
                 cn("rounded-md px-3 py-1.5 text-sm", isActive ? "bg-brand-50 font-medium text-brand-700 dark:bg-brand-700/20 dark:text-brand-500" : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800")
               }
@@ -51,7 +51,7 @@ export function Settings() {
             <Route path="config" element={<ConfigIO />} />
             <Route path="audit" element={<Audit />} />
             <Route path="account" element={<Account />} />
-            <Route path="*" element={<Navigate to={isAdmin ? "credentials" : "rules"} replace />} />
+            <Route path="*" element={<Navigate to={isAdmin ? "/settings/credentials" : "/settings/rules"} replace />} />
           </Routes>
         </div>
       </div>
