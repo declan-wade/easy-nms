@@ -1,0 +1,48 @@
+# easy-nms: copy this file, create the key, start.
+#
+#   openssl rand -base64 32 > enc_key.txt
+#   docker compose up -d
+#   open http://localhost:8080
+#
+# Keep enc_key.txt safe: SNMP credentials and notification URLs are encrypted with it.
+services:
+  easy-nms:
+    image: ghcr.io/declan-wade/easy-nms:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"        # web UI and API
+      - "162:162/udp"      # SNMP traps (remove if you do not use traps)
+    environment:
+      ENCRYPTION_KEY_FILE: /run/secrets/enc_key
+      EASYNMS_VM_URL: http://victoriametrics:8428
+      # EASYNMS_POLL_INTERVAL: 60s
+      # EASYNMS_TRUSTED_PROXIES: 172.16.0.0/12   # set when behind Caddy/Traefik/Nginx
+      # EASYNMS_SECURE_COOKIES: "true"          # set when served over HTTPS
+      TZ: ${TZ:-UTC}
+    secrets:
+      - enc_key
+    volumes:
+      - easy-nms-data:/data
+    depends_on:
+      - victoriametrics
+
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:v1.158.0
+    restart: unless-stopped
+    command:
+      - -storageDataPath=/storage
+      - -retentionPeriod=1y
+      - -httpListenAddr=:8428
+    volumes:
+      - vm-data:/storage
+    # Uncomment to let Grafana or other tools query VictoriaMetrics directly.
+    # ports:
+    #   - "8428:8428"
+
+secrets:
+  enc_key:
+    file: ./enc_key.txt
+
+volumes:
+  easy-nms-data:
+  vm-data:

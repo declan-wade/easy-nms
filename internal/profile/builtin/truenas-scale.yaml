@@ -1,0 +1,87 @@
+# TrueNAS SCALE (target: 27.0 on x86 Intel). SCALE runs net-snmp, so the system is covered by
+# net-snmp; ZFS pools and disk temperatures come from the TrueNAS MIB (enterprise 50536).
+#
+# Detected by probing the TrueNAS pool table, because SCALE reports the generic net-snmp Linux
+# sysObjectID and a plain Linux sysDescr.
+#
+# UNVERIFIED: column numbers follow the published FREENAS-MIB / TRUENAS-MIB layout. Whether SCALE
+# 27.0 still exposes every column (especially pool size/used) must be checked against a real walk.
+name: truenas-scale
+description: TrueNAS SCALE (ZFS pools, datasets, disk temperatures via TRUENAS-MIB)
+extends: net-snmp
+priority: 60
+match:
+  probe_oid: 1.3.6.1.4.1.50536.1.1.1
+
+tables:
+  - name: zpool
+    oid: 1.3.6.1.4.1.50536.1.1.1.1
+    unverified: true
+    labels:
+      - name: pool
+        column: "2"                     # zpoolDescr / zpoolName
+    metrics:
+      - name: zpool_size_bytes
+        column: "4"
+        multiply_by_column: "3"         # zpoolAllocationUnits
+        unit: bytes
+      - name: zpool_used_bytes
+        column: "5"
+        multiply_by_column: "3"
+        unit: bytes
+      - name: zpool_avail_bytes
+        column: "6"
+        multiply_by_column: "3"
+        unit: bytes
+      # zpoolHealth enum: 0 online, 1 degraded, 2 faulted, 3 offline, 4 unavail, 5 removed.
+      - name: zpool_health
+        column: "7"
+        help: 0 online, 1 degraded, 2 faulted, 3 offline, 4 unavail, 5 removed
+      - name: zpool_read_ops
+        column: "8"
+        type: counter
+      - name: zpool_write_ops
+        column: "9"
+        type: counter
+      - name: zpool_read_bytes
+        column: "10"
+        type: counter
+        unit: bytes
+      - name: zpool_write_bytes
+        column: "11"
+        type: counter
+        unit: bytes
+
+  - name: dataset
+    oid: 1.3.6.1.4.1.50536.1.2.1.1
+    unverified: true
+    labels:
+      - name: dataset
+        column: "2"
+    filters:
+      # Skip the TrueNAS system dataset and app internals.
+      - label: dataset
+        regex: '(^|/)(\.system|ix-applications|\.ix-virt)(/|$)'
+        exclude: true
+    metrics:
+      - name: dataset_size_bytes
+        column: "4"
+        multiply_by_column: "3"
+        unit: bytes
+      - name: dataset_used_bytes
+        column: "5"
+        multiply_by_column: "3"
+        unit: bytes
+
+  # hddTempTable: temperature in milli-degrees C.
+  - name: disk_temperature
+    oid: 1.3.6.1.4.1.50536.3.1
+    unverified: true
+    labels:
+      - name: disk
+        column: "2"
+    metrics:
+      - name: disk_temperature_celsius
+        column: "3"
+        unit: celsius
+        scale: 0.001

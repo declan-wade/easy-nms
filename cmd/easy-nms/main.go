@@ -1,0 +1,348 @@
+// Command easy-nms is a lightweight, docker-native SNMP network monitoring system.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/declan-wade/easy-nms/internal/alert"
+	"github.com/declan-wade/easy-nms/internal/api"
+	"github.com/declan-wade/easy-nms/internal/config"
+	"github.com/declan-wade/easy-nms/internal/confio"
+	"github.com/declan-wade/easy-nms/internal/discovery"
+	"github.com/declan-wade/easy-nms/internal/events"
+	"github.com/declan-wade/easy-nms/internal/metrics"
+	"github.com/declan-wade/easy-nms/internal/ping"
+	"github.com/declan-wade/easy-nms/internal/poller"
+	"github.com/declan-wade/easy-nms/internal/profile"
+	"github.com/declan-wade/easy-nms/internal/secret"
+	"github.com/declan-wade/easy-nms/internal/snmpc"
+	"github.com/declan-wade/easy-nms/internal/store"
+	"github.com/declan-wade/easy-nms/internal/trap"
+	"github.com/declan-wade/easy-nms/web"
+)
+
+// version is set at build time with -ldflags "-X main.version=..."
+var version = "dev"
+
+func main() {
+	cmd := "serve"
+	args := os.Args[1:]
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		cmd, args = args[0], args[1:]
+	}
+	var err error
+	switch cmd {
+	case "serve":
+		err = serve()
+	case "profile-check":
+		err = profileCheck(args)
+	case "backup":
+		err = backup(args)
+	case "rotate-key":
+		err = rotateKey(args)
+	case "healthcheck":
+		err = healthcheck()
+	case "version":
+		fmt.Println(version)
+	case "help", "-h", "--help":
+		usage()
+	default:
+		usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Print(`easy-nms ` + version + `
+
+Usage:
+  easy-nms [serve]                         run the server (default)
+  easy-nms profile-check --walk FILE       show which profile matches a recorded snmpwalk and what it collects
+  easy-nms profile-check --host H --community C   same, against a live device (SNMP v2c)
+  easy-nms backup --out FILE               write a consistent snapshot of the database
+  easy-nms rotate-key --new-key-file FILE  re-encrypt all secrets with a new key (stop the server first)
+  easy-nms healthcheck                     exit 0 if the local server answers /healthz
+  easy-nms version
+`)
+}
+
+func newLogger(level string) *slog.Logger {
+	var l slog.Level
+	_ = l.UnmarshalText([]byte(level))
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: l}))
+}
+
+// openBox loads the encryption key and checks it matches the one the database was set up with.
+func openBox(ctx context.Context, cfg *config.Config, st *store.Store) (*secret.Box, error) {
+	if cfg.EncryptionKey == "" {
+		return nil, errors.New("ENCRYPTION_KEY or ENCRYPTION_KEY_FILE must be set (generate one with: openssl rand -base64 32)")
+	}
+	box, err := secret.New(cfg.EncryptionKey)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := st.GetMeta(ctx, "key_id")
+	if err != nil {
+		return nil, err
+	}
+	if stored == "" {
+		if err := st.SetMeta(ctx, "key_id", box.KeyID); err != nil {
+			return nil, err
+		}
+	} else if stored != box.KeyID {
+		return nil, errors.New("ENCRYPTION_KEY does not match the key this database was created with; restore the original key or run rotate-key")
+	}
+	return box, nil
+}
+
+func serve() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	log := newLogger(cfg.LogLevel)
+	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
+		return fmt.Errorf("data dir: %w", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	st, err := store.Open(cfg.DataDir)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer st.Close()
+	box, err := openBox(ctx, cfg, st)
+	if err != nil {
+		return err
+	}
+	_ = st.MarkStaleJobs(ctx)
+
+	reg, err := profile.Load(cfg.ProfilesDirUser)
+	if err != nil {
+		return fmt.Errorf("profiles: %w", err)
+	}
+
+	// Optional config-as-code seed, with ${ENV} expansion for secrets.
+	seed := filepath.Join(cfg.DataDir, "config.yaml")
+	if b, err := os.ReadFile(seed); err == nil {
+		sum, err := confio.Import(ctx, st, box, []byte(os.ExpandEnv(string(b))), "")
+		if err != nil {
+			return fmt.Errorf("%s: %w", seed, err)
+		}
+		log.Info("applied config seed", "file", seed, "devices", sum.Devices, "credentials", sum.Credentials, "rules", sum.Rules, "channels", sum.Channels)
+		for _, w := range sum.Warnings {
+			log.Warn("config seed", "warning", w)
+		}
+	}
+
+	bus := events.NewBus()
+	vm := metrics.New(cfg.VMURL, log)
+	notifier := alert.NewNotifier(st, box, log)
+	engine := alert.NewEngine(st, notifier, bus, log)
+	if err := engine.Load(ctx); err != nil {
+		return err
+	}
+	pl := poller.New(st, box, reg, vm, engine, bus, ping.New(cfg.PingEnabled), log, poller.Options{
+		Interval: cfg.PollInterval, Workers: cfg.PollWorkers, InventoryEvery: cfg.InventoryEvery,
+	})
+	disc := discovery.New(st, box, pl, bus, log)
+	var traps *trap.Receiver
+	if cfg.TrapListen != "" {
+		traps = trap.New(st, box, engine, log)
+		go traps.Run(ctx, cfg.TrapListen)
+	}
+
+	srv, err := api.New(api.Deps{
+		Store: st, Box: box, Poller: pl, Discovery: disc, Alerts: engine, Notifier: notifier, VM: vm, Bus: bus, Log: log,
+		UI: web.FS(), TrustedProxies: cfg.TrustedProxies, SecureCookies: cfg.SecureCookies, Version: version,
+		OnCredsChanged: func() {
+			if traps != nil {
+				traps.Reload(context.Background())
+			}
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	go vm.Run(ctx)
+	go pl.Run(ctx)
+	go housekeeping(ctx, st, log)
+
+	hs := &http.Server{Addr: cfg.Listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(sctx)
+	}()
+	if web.FS() == nil {
+		log.Warn("UI not built into this binary; serving API only")
+	}
+	log.Info("easy-nms started", "version", version, "listen", cfg.Listen, "metrics", cfg.VMURL, "poll_interval", cfg.PollInterval)
+	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	log.Info("shutting down")
+	return nil
+}
+
+// housekeeping prunes expired sessions and events older than 90 days.
+func housekeeping(ctx context.Context, st *store.Store, log *slog.Logger) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		_ = st.PruneSessions(ctx)
+		if err := st.PruneEvents(ctx, time.Now().Add(-90*24*time.Hour).Unix()); err != nil {
+			log.Warn("prune events", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func profileCheck(args []string) error {
+	fs := flag.NewFlagSet("profile-check", flag.ExitOnError)
+	walk := fs.String("walk", "", "recorded snmpwalk file (numeric OIDs, -On)")
+	host := fs.String("host", "", "live device to poll instead of a walk")
+	community := fs.String("community", "public", "SNMP v2c community for --host")
+	force := fs.String("profile", "", "force a profile instead of auto-selecting")
+	dir := fs.String("profiles", "", "extra profile directory (as /data/profiles)")
+	fs.Parse(args)
+	reg, err := profile.Load(*dir)
+	if err != nil {
+		return err
+	}
+	var src snmpc.Source
+	switch {
+	case *walk != "":
+		f, err := os.Open(*walk)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		w, err := snmpc.ParseWalk(f)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("walk: %s (%d varbinds)\n", *walk, w.Len())
+		src = w
+	case *host != "":
+		c, err := snmpc.Dial(snmpc.Params{Host: *host, Version: "v2c", Community: *community, Timeout: 3 * time.Second, Retries: 1})
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		src = c
+	default:
+		return errors.New("--walk or --host is required")
+	}
+	rep, err := reg.Check(src, *force)
+	if err != nil {
+		return err
+	}
+	rep.Print(os.Stdout)
+	return nil
+}
+
+func backup(args []string) error {
+	fs := flag.NewFlagSet("backup", flag.ExitOnError)
+	out := fs.String("out", "", "destination file")
+	fs.Parse(args)
+	if *out == "" {
+		*out = fmt.Sprintf("easy-nms-backup-%s.db", time.Now().Format("20060102-150405"))
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := st.Backup(context.Background(), *out); err != nil {
+		return err
+	}
+	fmt.Println("wrote", *out)
+	return nil
+}
+
+func rotateKey(args []string) error {
+	fs := flag.NewFlagSet("rotate-key", flag.ExitOnError)
+	newFile := fs.String("new-key-file", "", "file holding the new key")
+	fs.Parse(args)
+	if *newFile == "" {
+		return errors.New("--new-key-file is required")
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	st, err := store.Open(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	oldBox, err := openBox(ctx, cfg, st)
+	if err != nil {
+		return err
+	}
+	b, err := os.ReadFile(*newFile)
+	if err != nil {
+		return err
+	}
+	newBox, err := secret.New(strings.TrimSpace(string(b)))
+	if err != nil {
+		return err
+	}
+	n, err := st.Reencrypt(ctx, oldBox.Open, newBox.Seal)
+	if err != nil {
+		return err
+	}
+	if err := st.SetMeta(ctx, "key_id", newBox.KeyID); err != nil {
+		return err
+	}
+	fmt.Printf("re-encrypted %d secrets; update ENCRYPTION_KEY / ENCRYPTION_KEY_FILE to the new key before starting\n", n)
+	return nil
+}
+
+func healthcheck() error {
+	addr := os.Getenv("EASYNMS_LISTEN")
+	if addr == "" {
+		addr = ":8080"
+	}
+	if strings.HasPrefix(addr, ":") {
+		addr = "127.0.0.1" + addr
+	}
+	c := &http.Client{Timeout: 3 * time.Second}
+	resp, err := c.Get("http://" + addr + "/healthz")
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("status %d", resp.StatusCode)
+	}
+	return nil
+}
