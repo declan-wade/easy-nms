@@ -26,6 +26,7 @@ COPY --from=build --chown=65532:65532 /out/data /data
 ENV EASYNMS_DATA_DIR=/data
 VOLUME /data
 EXPOSE 8080/tcp 162/udp
+EXPOSE 1514/udp 1514/tcp
 USER 65532:65532
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD ["/easy-nms", "healthcheck"]
 ENTRYPOINT ["/easy-nms"]

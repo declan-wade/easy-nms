@@ -20,14 +20,18 @@ services:
     ports:
       - "8080:8080"        # web UI and API
       - "162:162/udp"      # SNMP traps (remove if you do not use traps)
+      - "514:1514/udp"     # syslog (remove both syslog lines if you do not use syslog)
+      - "514:1514/tcp"     # syslog over TCP
     environment:
       ENCRYPTION_KEY_FILE: /run/secrets/enc_key
       EASYNMS_VM_URL: http://victoriametrics:8428
+      EASYNMS_VL_URL: http://victorialogs:9428
       # EASYNMS_POLL_INTERVAL: 60s
       # EASYNMS_TRUSTED_PROXIES: 172.16.0.0/12   # set when behind Caddy/Traefik/Nginx
       # EASYNMS_SECURE_COOKIES: "true"          # set when served over HTTPS
       # EASYNMS_TRAP_COMMUNITIES: mycommunity    # only accept v1/v2c traps with these communities
       # EASYNMS_BACKUP_INTERVAL: 24h             # database backups to /data/backups (0 disables)
+      # EASYNMS_SYSLOG_ALLOW: 192.168.1.0/24     # only accept syslog from these networks/addresses
       TZ: ${TZ:-UTC}
     secrets:
       - enc_key
@@ -36,6 +40,8 @@ services:
     depends_on:
       victoriametrics:
         condition: service_healthy
+      victorialogs:
+        condition: service_started   # syslog is buffered in memory until VictoriaLogs is ready
     logging: *logging
     deploy:
       resources:
@@ -66,6 +72,32 @@ services:
     # ports:
     #   - "8428:8428"
 
+  victorialogs:
+    image: victoriametrics/victoria-logs:v1.55.0
+    restart: unless-stopped
+    command:
+      - -storageDataPath=/vlogs
+      - -retentionPeriod=30d                      # how long syslog messages are kept
+      - -retention.maxDiskSpaceUsageBytes=10GiB   # oldest days are dropped first when this is reached
+      - -httpListenAddr=:9428
+    volumes:
+      - vl-data:/vlogs
+    healthcheck:
+      # The image has no shell or wget; the binary has its own check.
+      test: ["CMD", "/victoria-logs-prod", "-healthcheck", "-httpListenAddr=:9428"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *logging
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    # Uncomment to use the VictoriaLogs web UI or Grafana's VictoriaLogs data source directly.
+    # ports:
+    #   - "9428:9428"
+
 secrets:
   enc_key:
     file: ./enc_key.txt
@@ -73,3 +105,4 @@ secrets:
 volumes:
   easy-nms-data:
   vm-data:
+  vl-data:

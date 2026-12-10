@@ -32,6 +32,12 @@ type Config struct {
 	EventDays       int           // EASYNMS_EVENT_RETENTION_DAYS, default 90
 	AlertDays       int           // EASYNMS_ALERT_RETENTION_DAYS, resolved alerts, default 365
 	AuditDays       int           // EASYNMS_AUDIT_RETENTION_DAYS, default 365
+	VLURL           string        // EASYNMS_VL_URL, default http://victorialogs:9428
+	SyslogListen    string        // EASYNMS_SYSLOG_LISTEN, UDP and TCP, default :1514; empty disables
+	SyslogAllow     []string      // EASYNMS_SYSLOG_ALLOW, comma separated CIDRs or addresses; empty accepts any source
+	SyslogDropUnk   bool          // EASYNMS_SYSLOG_DROP_UNKNOWN, default false
+	SyslogRate      int           // EASYNMS_SYSLOG_RATE, messages per source per minute, default 6000; 0 disables
+	SyslogBufferMB  int           // EASYNMS_SYSLOG_BUFFER_MB, memory for messages waiting to be written, default 32
 }
 
 func Load() (*Config, error) {
@@ -69,6 +75,22 @@ func Load() (*Config, error) {
 		}
 	}
 	c.TrapDropUnknown = envBool("EASYNMS_TRAP_DROP_UNKNOWN", false)
+	c.VLURL = strings.TrimRight(env("EASYNMS_VL_URL", "http://victorialogs:9428"), "/")
+	c.SyslogListen = env("EASYNMS_SYSLOG_LISTEN", ":1514")
+	if p := env("EASYNMS_SYSLOG_ALLOW", ""); p != "" {
+		for _, s := range strings.Split(p, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				c.SyslogAllow = append(c.SyslogAllow, s)
+			}
+		}
+	}
+	c.SyslogDropUnk = envBool("EASYNMS_SYSLOG_DROP_UNKNOWN", false)
+	if c.SyslogRate, err = strconv.Atoi(env("EASYNMS_SYSLOG_RATE", "6000")); err != nil || c.SyslogRate < 0 {
+		return nil, fmt.Errorf("EASYNMS_SYSLOG_RATE must be 0 or a positive integer")
+	}
+	if c.SyslogBufferMB, err = strconv.Atoi(env("EASYNMS_SYSLOG_BUFFER_MB", "32")); err != nil || c.SyslogBufferMB < 1 {
+		return nil, fmt.Errorf("EASYNMS_SYSLOG_BUFFER_MB must be a positive integer")
+	}
 	c.LogFormat = env("EASYNMS_LOG_FORMAT", "text")
 	if c.LogFormat != "text" && c.LogFormat != "json" {
 		return nil, fmt.Errorf("EASYNMS_LOG_FORMAT must be text or json")

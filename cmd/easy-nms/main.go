@@ -22,6 +22,7 @@ import (
 	"github.com/declan-wade/easy-nms/internal/confio"
 	"github.com/declan-wade/easy-nms/internal/discovery"
 	"github.com/declan-wade/easy-nms/internal/events"
+	"github.com/declan-wade/easy-nms/internal/logs"
 	"github.com/declan-wade/easy-nms/internal/metrics"
 	"github.com/declan-wade/easy-nms/internal/ping"
 	"github.com/declan-wade/easy-nms/internal/poller"
@@ -29,6 +30,7 @@ import (
 	"github.com/declan-wade/easy-nms/internal/secret"
 	"github.com/declan-wade/easy-nms/internal/snmpc"
 	"github.com/declan-wade/easy-nms/internal/store"
+	"github.com/declan-wade/easy-nms/internal/syslog"
 	"github.com/declan-wade/easy-nms/internal/trap"
 	"github.com/declan-wade/easy-nms/web"
 )
@@ -177,6 +179,22 @@ func serve() error {
 		})
 		go traps.Run(ctx, cfg.TrapListen)
 	}
+	var logStore *logs.Client
+	if cfg.VLURL != "" {
+		logStore = logs.New(cfg.VLURL, cfg.SyslogBufferMB<<20, log)
+	}
+	var syslogRx *syslog.Receiver
+	if cfg.SyslogListen != "" && logStore != nil {
+		allow, err := syslog.ParseAllow(cfg.SyslogAllow)
+		if err != nil {
+			return fmt.Errorf("EASYNMS_SYSLOG_ALLOW: %w", err)
+		}
+		syslogRx = syslog.New(logStore, st, log, syslog.Options{
+			Allow: allow, DropUnknown: cfg.SyslogDropUnk, RatePerMinute: cfg.SyslogRate,
+		})
+	} else if cfg.SyslogListen != "" {
+		log.Warn("syslog receiver disabled: EASYNMS_VL_URL is empty")
+	}
 
 	srv, err := api.New(api.Deps{
 		Store: st, Box: box, Poller: pl, Discovery: disc, Alerts: engine, Notifier: notifier, VM: vm, Bus: bus, Log: log,
@@ -186,12 +204,26 @@ func serve() error {
 				traps.Reload(context.Background())
 			}
 		},
+		Logs: logStore, Syslog: syslogRx, SyslogListen: cfg.SyslogListen,
 	})
 	if err != nil {
 		return err
 	}
 
 	go vm.Run(ctx)
+	// The log writer gets its own context so it can flush buffered entries after the
+	// receiver has stopped; it is cancelled once the HTTP server has shut down.
+	logCtx, stopLogs := context.WithCancel(context.Background())
+	logsDone := make(chan struct{})
+	if logStore != nil {
+		go func() { logStore.Run(logCtx); close(logsDone) }()
+	} else {
+		close(logsDone)
+	}
+	defer func() { stopLogs(); <-logsDone }()
+	if syslogRx != nil {
+		go syslogRx.Run(ctx, cfg.SyslogListen)
+	}
 	go pl.Run(ctx)
 	go housekeeping(ctx, st, cfg, log)
 

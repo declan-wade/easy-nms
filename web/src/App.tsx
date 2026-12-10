@@ -9,6 +9,7 @@ import { DevicePage } from "@/pages/DevicePage";
 import { InterfacePage } from "@/pages/InterfacePage";
 import { Alerts } from "@/pages/Alerts";
 import { Events } from "@/pages/Events";
+import { Logs } from "@/pages/Logs";
 import { Discovery } from "@/pages/Discovery";
 import { Settings } from "@/pages/Settings";
 
@@ -27,6 +28,7 @@ function Gate() {
         <Route path="/interfaces/:id" element={<InterfacePage />} />
         <Route path="/alerts" element={<Alerts />} />
         <Route path="/events" element={<Events />} />
+        <Route path="/logs" element={<Logs />} />
         <Route path="/discovery" element={<Discovery />} />
         <Route path="/settings/*" element={<Settings />} />
         <Route path="*" element={<Navigate to="/" replace />} />

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { Bell, LayoutDashboard, List, LogOut, Moon, Radar, Server, Settings, Sun, Search } from "lucide-react";
+import { Bell, LayoutDashboard, List, LogOut, Moon, Radar, ScrollText, Server, Settings, Sun, Search } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { cn } from "@/lib/utils";
@@ -11,6 +11,7 @@ const nav = [
   { to: "/devices", label: "Devices", icon: Server },
   { to: "/alerts", label: "Alerts", icon: Bell },
   { to: "/events", label: "Events", icon: List },
+  { to: "/logs", label: "Logs", icon: ScrollText },
   { to: "/discovery", label: "Discovery", icon: Radar },
   { to: "/settings", label: "Settings", icon: Settings },
 ];
