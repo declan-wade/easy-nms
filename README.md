@@ -44,7 +44,7 @@ Open http://localhost:8080 and create the admin account. Then:
 Images are published to `ghcr.io/declan-wade/easy-nms` by CI: `edge` tracks `main`, and `latest`
 plus version tags are published from release tags. Until the first release is tagged, set the
 image in `compose.yaml` to `ghcr.io/declan-wade/easy-nms:edge` or build it yourself with
-`docker build -t ghcr.io/declan-wade/easy-nms:latest .`.
+`docker build -t ghcr.io/declan-wade/easy-nms:0.1 .`.
 
 Keep `enc_key.txt` safe and backed up. SNMP credentials, notification URLs and TOTP secrets are
 encrypted with it; without it they cannot be recovered.
@@ -217,6 +217,11 @@ make dev                                                         # Go server on 
 cd web && npm install && npm run dev                             # UI with hot reload on :5173
 make test
 ```
+
+Releases: push a `vX.Y.Z` tag on `main`. CI tests it, publishes the image as `X.Y.Z`, `X.Y` and
+`latest` (amd64 and arm64, with SBOM and provenance), and creates a GitHub release with notes
+generated from the merged pull requests. Bump the image tag in `compose.yaml` when the minor
+version changes.
 
 Layout: `cmd/easy-nms` (entry point), `internal/` (snmpc, profile, poller, alert, trap, discovery,
 api, store, ...), `internal/profile/builtin/*.yaml` (device profiles), `web/` (React UI, embedded

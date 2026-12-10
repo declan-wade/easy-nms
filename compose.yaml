@@ -15,7 +15,7 @@ x-logging: &logging
 
 services:
   easy-nms:
-    image: ghcr.io/declan-wade/easy-nms:latest
+    image: ghcr.io/declan-wade/easy-nms:0.1   # minor version: picks up 0.1.x fixes, not 0.2
     restart: unless-stopped
     ports:
       - "8080:8080"        # web UI and API
