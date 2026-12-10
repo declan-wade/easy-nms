@@ -62,13 +62,14 @@ type Engine struct {
 	patterns map[int64]*regexp.Regexp
 	open     map[alertKey]*store.Alert
 	pending  map[alertKey]time.Time
+	missing  map[alertKey]int // consecutive polls in which an open threshold alert's sample was absent
 	failures map[int64]int
 	now      func() time.Time
 }
 
 func NewEngine(st *store.Store, n *Notifier, bus *events.Bus, log *slog.Logger) *Engine {
 	return &Engine{st: st, n: n, bus: bus, log: log, now: time.Now,
-		open: map[alertKey]*store.Alert{}, pending: map[alertKey]time.Time{}, failures: map[int64]int{}, patterns: map[int64]*regexp.Regexp{}}
+		open: map[alertKey]*store.Alert{}, pending: map[alertKey]time.Time{}, missing: map[alertKey]int{}, failures: map[int64]int{}, patterns: map[int64]*regexp.Regexp{}}
 }
 
 // Load reads rules and open alerts from the database. Call at start and after rule changes.
@@ -161,6 +162,11 @@ func (e *Engine) Evaluate(ctx context.Context, res *PollResult) {
 	}
 	for _, r := range e.rules {
 		if !r.Enabled || !e.inScope(r, d) {
+			// A rule that was disabled or no longer covers this device cannot clear its
+			// own alerts, so close them here instead of leaving them open forever.
+			if r.Kind != "trap" {
+				e.resolveStale(ctx, r, d, nil, "no longer applies (rule disabled or out of scope)")
+			}
 			continue
 		}
 		switch r.Kind {
@@ -189,6 +195,7 @@ func (e *Engine) evalBuiltin(ctx context.Context, r *store.Rule, res *PollResult
 			return
 		}
 		re := e.patterns[r.ID]
+		seen := map[alertKey]bool{}
 		for _, i := range res.Interfaces {
 			if i.Removed {
 				continue
@@ -197,13 +204,20 @@ func (e *Engine) evalBuiltin(ctx context.Context, r *store.Rule, res *PollResult
 				continue
 			}
 			k := alertKey{r.ID, d.ID, "if:" + i.Name}
+			seen[k] = true
 			// ifOperStatus 2=down, 7=lowerLayerDown; admin 1=up.
 			if i.AdminStatus == 1 && (i.OperStatus == 2 || i.OperStatus == 7) {
 				e.fire(ctx, r, d, k, float64(i.OperStatus), fmt.Sprintf("Interface %s on %s is down (admin up)", i.Name, d.DisplayName()))
 			} else if i.OperStatus == 1 || i.AdminStatus == 2 {
 				e.resolve(ctx, r, d, k, fmt.Sprintf("Interface %s on %s is up", i.Name, d.DisplayName()))
+			} else if i.OperStatus == 5 || i.OperStatus == 6 {
+				// 5=dormant, 6=notPresent: no longer down in the sense this rule fires on.
+				e.resolve(ctx, r, d, k, fmt.Sprintf("Interface %s on %s is no longer down", i.Name, d.DisplayName()))
 			}
 		}
+		// Interfaces that were removed from the device, or no longer match the rule's
+		// pattern, will never report "up" again, so close their alerts.
+		e.resolveStale(ctx, r, d, seen, "interface removed or no longer matched by the rule")
 	case "rebooted":
 		k := alertKey{r.ID, d.ID, ""}
 		if res.Rebooted {
@@ -266,6 +280,34 @@ func (e *Engine) evalThreshold(ctx context.Context, r *store.Rule, res *PollResu
 		}
 	}
 	_ = seen
+	// An open alert whose sample stops being reported (sensor, disk or interface gone)
+	// would otherwise stay open forever. Allow a few missed polls before closing it so a
+	// single skipped rate sample does not cause a resolve/fire flap.
+	for k := range seen {
+		delete(e.missing, k)
+	}
+	for k := range e.open {
+		if k.rule != r.ID || k.device != d.ID || seen[k] {
+			continue
+		}
+		delete(e.pending, k)
+		e.missing[k]++
+		if e.missing[k] >= DownAfter {
+			delete(e.missing, k)
+			e.resolve(ctx, r, d, k, fmt.Sprintf("%s no longer reported (%s)", r.Metric, e.open[k].Message))
+		}
+	}
+}
+
+// resolveStale closes open alerts for rule r on device d whose key is not in keep.
+func (e *Engine) resolveStale(ctx context.Context, r *store.Rule, d *store.Device, keep map[alertKey]bool, why string) {
+	for k, a := range e.open {
+		if k.rule != r.ID || k.device != d.ID || keep[k] {
+			continue
+		}
+		delete(e.missing, k)
+		e.resolve(ctx, r, d, k, fmt.Sprintf("%s: %s", a.Message, why))
+	}
 }
 
 func labelSubject(l map[string]string) string {
@@ -285,6 +327,7 @@ func (e *Engine) fire(ctx context.Context, r *store.Rule, d *store.Device, k ale
 	now := e.now()
 	if a, ok := e.open[k]; ok {
 		a.Value = value
+		a.Message = msg // keep the shown text in step with the current value
 		if a.State == "firing" && r.CooldownS > 0 && now.Unix()-a.LastNotifiedAt >= int64(r.CooldownS) {
 			a.LastNotifiedAt = now.Unix()
 			e.n.Dispatch(r.ChannelIDs, fmt.Sprintf("[STILL FIRING] %s: %s", r.Severity, msg))
@@ -422,6 +465,30 @@ func (e *Engine) ForgetDevice(id int64) {
 	}
 	for k := range e.pending {
 		if k.device == id {
+			delete(e.pending, k)
+		}
+	}
+	for k := range e.missing {
+		if k.device == id {
+			delete(e.missing, k)
+		}
+	}
+}
+
+// ResolveDevice closes a device's open poll-based alerts, for example when the device is
+// disabled and will no longer be polled. Trap alerts stay open until a user resolves them.
+func (e *Engine) ResolveDevice(ctx context.Context, d *store.Device, why string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.failures, d.ID)
+	for _, r := range e.rules {
+		if r.Kind == "trap" {
+			continue
+		}
+		e.resolveStale(ctx, r, d, nil, why)
+	}
+	for k := range e.pending {
+		if k.device == d.ID {
 			delete(e.pending, k)
 		}
 	}

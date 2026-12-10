@@ -212,6 +212,10 @@ func (s *Server) updateDevice(w http.ResponseWriter, r *http.Request) {
 		s.storeErr(w, err)
 		return
 	}
+	if d.Disabled {
+		// A disabled device is not polled, so its alerts would never clear on their own.
+		s.Alerts.ResolveDevice(ctx, d, "device disabled")
+	}
 	s.Store.Audit(ctx, userOf(r).Username, "device_updated", d.Host)
 	s.Poller.PollNow(d.ID, reinventory)
 	writeJSON(w, http.StatusOK, d)
