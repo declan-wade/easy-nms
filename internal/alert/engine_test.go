@@ -126,3 +126,94 @@ func TestInterfaceDownAndTrap(t *testing.T) {
 		t.Fatalf("notifications: %v", s.msgs)
 	}
 }
+
+func TestThresholdMessageTracksValue(t *testing.T) {
+	e, st, d, _ := setup(t)
+	ctx := context.Background()
+	t0 := time.Now()
+	for i, v := range []float64{95, 95, 95, 97} {
+		e.Evaluate(ctx, &PollResult{Device: d, Reachable: true, Samples: []Sample{{Name: "cpu_percent", Value: v}}, TS: t0.Add(time.Duration(i) * 60 * time.Second)})
+	}
+	a := openAlerts(t, st)
+	if len(a) != 1 || a[0].Value != 97 || a[0].Message != "cpu_percent on sw1 is 97 (> 90)" {
+		t.Fatalf("got %+v", a)
+	}
+}
+
+func TestThresholdResolvesWhenSampleDisappears(t *testing.T) {
+	e, st, d, _ := setup(t)
+	ctx := context.Background()
+	t0 := time.Now()
+	hot := []Sample{{Name: "cpu_percent", Value: 95}}
+	for i := 0; i < 3; i++ {
+		e.Evaluate(ctx, &PollResult{Device: d, Reachable: true, Samples: hot, TS: t0.Add(time.Duration(i) * 60 * time.Second)})
+	}
+	if len(openAlerts(t, st)) != 1 {
+		t.Fatal("should fire")
+	}
+	for i := 0; i < DownAfter-1; i++ {
+		e.Evaluate(ctx, &PollResult{Device: d, Reachable: true, TS: t0.Add(time.Duration(3+i) * 60 * time.Second)})
+	}
+	if len(openAlerts(t, st)) != 1 {
+		t.Fatal("should tolerate a few missed samples")
+	}
+	e.Evaluate(ctx, &PollResult{Device: d, Reachable: true, TS: t0.Add(10 * 60 * time.Second)})
+	if len(openAlerts(t, st)) != 0 {
+		t.Fatal("should resolve once the sample has been gone for DownAfter polls")
+	}
+}
+
+func TestInterfaceAlertResolvesWhenRemoved(t *testing.T) {
+	e, st, d, _ := setup(t)
+	ctx := context.Background()
+	down := []*store.Interface{{IfIndex: 1, Name: "eth0", AdminStatus: 1, OperStatus: 2}}
+	e.Evaluate(ctx, &PollResult{Device: d, Reachable: true, Interfaces: down, TS: time.Now()})
+	if len(openAlerts(t, st)) != 1 {
+		t.Fatal("should fire")
+	}
+	gone := []*store.Interface{{IfIndex: 1, Name: "eth0", AdminStatus: 1, OperStatus: 2, Removed: true}}
+	e.Evaluate(ctx, &PollResult{Device: d, Reachable: true, Interfaces: gone, TS: time.Now()})
+	if len(openAlerts(t, st)) != 0 {
+		t.Fatal("removed interface should resolve its alert")
+	}
+	e.Evaluate(ctx, &PollResult{Device: d, Reachable: true, Interfaces: down, TS: time.Now()})
+	notPresent := []*store.Interface{{IfIndex: 1, Name: "eth0", AdminStatus: 1, OperStatus: 6}}
+	e.Evaluate(ctx, &PollResult{Device: d, Reachable: true, Interfaces: notPresent, TS: time.Now()})
+	if len(openAlerts(t, st)) != 0 {
+		t.Fatal("notPresent interface should resolve its alert")
+	}
+}
+
+func TestDisabledRuleResolvesAlerts(t *testing.T) {
+	e, st, d, _ := setup(t)
+	ctx := context.Background()
+	down := []*store.Interface{{IfIndex: 1, Name: "eth0", AdminStatus: 1, OperStatus: 2}}
+	e.Evaluate(ctx, &PollResult{Device: d, Reachable: true, Interfaces: down, TS: time.Now()})
+	a := openAlerts(t, st)
+	if len(a) != 1 {
+		t.Fatal("should fire")
+	}
+	r, _ := st.GetRule(ctx, a[0].RuleID)
+	r.Enabled = false
+	st.SaveRule(ctx, r)
+	e.Load(ctx)
+	e.Evaluate(ctx, &PollResult{Device: d, Reachable: true, Interfaces: down, TS: time.Now()})
+	if len(openAlerts(t, st)) != 0 {
+		t.Fatal("disabled rule should resolve its alerts")
+	}
+}
+
+func TestResolveDevice(t *testing.T) {
+	e, st, d, _ := setup(t)
+	ctx := context.Background()
+	for i := 0; i < DownAfter; i++ {
+		e.Evaluate(ctx, &PollResult{Device: d, Reachable: false, Error: "timeout", TS: time.Now()})
+	}
+	if len(openAlerts(t, st)) != 1 {
+		t.Fatal("should fire")
+	}
+	e.ResolveDevice(ctx, d, "device disabled")
+	if len(openAlerts(t, st)) != 0 {
+		t.Fatal("disabling a device should resolve its alerts")
+	}
+}
