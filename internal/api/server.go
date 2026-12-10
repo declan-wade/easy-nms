@@ -244,7 +244,15 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "database: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": s.Version})
+	// VictoriaMetrics being down is reported but does not fail the check: restarting easy-nms
+	// would not fix it, and alerts and traps keep working without it.
+	metricsStatus := "ok"
+	if s.VM != nil {
+		if err := s.VM.Ping(ctx); err != nil {
+			metricsStatus = "error: " + err.Error()
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": s.Version, "metrics": metricsStatus})
 }
 
 func (s *Server) meta(w http.ResponseWriter, r *http.Request) {

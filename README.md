@@ -70,6 +70,12 @@ All settings are environment variables. Most people only need the key.
 | `EASYNMS_SECURE_COOKIES` | `false` | Force the Secure cookie flag (set automatically when a trusted proxy reports HTTPS). |
 | `EASYNMS_DATA_DIR` | `/data` | Database, user profiles and the optional `config.yaml`. |
 | `EASYNMS_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
+| `EASYNMS_LOG_FORMAT` | `text` | `text` or `json`. |
+| `EASYNMS_BACKUP_INTERVAL` | `24h` | How often to write a database backup to `/data/backups`. `0` turns scheduled backups off. |
+| `EASYNMS_BACKUP_KEEP` | `7` | Scheduled backups to keep. |
+| `EASYNMS_EVENT_RETENTION_DAYS` | `90` | Days to keep events (including traps). |
+| `EASYNMS_ALERT_RETENTION_DAYS` | `365` | Days to keep resolved alerts. |
+| `EASYNMS_AUDIT_RETENTION_DAYS` | `365` | Days to keep audit log entries. |
 
 Metrics retention is set on the VictoriaMetrics container (`-retentionPeriod=1y` in the compose
 file).
@@ -165,6 +171,43 @@ password. Add `--reset-totp` if the authenticator is lost too.
 
 Back up the `easy-nms-data` volume (or run `backup`) and `enc_key.txt`. Metrics live in the
 `vm-data` volume. Upgrades are a tag bump: database migrations run at start.
+
+easy-nms writes a database backup to `/data/backups` once a day and keeps the newest seven
+(`EASYNMS_BACKUP_INTERVAL`, `EASYNMS_BACKUP_KEEP`). Before applying a new database migration it
+also writes `pre-migration-<version>-<time>.db` there; these are never removed automatically.
+The backups live in the same volume as the database, so copy `/data/backups` somewhere else as
+part of your normal backups.
+
+Restore (the image has no shell, so the copy runs in a busybox container with the volume
+mounted; the volume is named `<folder>_easy-nms-data`, check with `docker volume ls`):
+
+```sh
+docker compose stop easy-nms
+docker compose cp easy-nms:/data/backups/easy-nms-20260101-030000.db ./restore.db   # or use your own copy
+docker run --rm -v easy-nms_easy-nms-data:/data -v "$PWD/restore.db:/restore.db:ro" busybox \
+  sh -c 'cp /restore.db /data/easy-nms.db && rm -f /data/easy-nms.db-wal /data/easy-nms.db-shm && chown 65532:65532 /data/easy-nms.db'
+docker compose start easy-nms
+```
+
+The restored database must be used with the same `enc_key.txt` it was created with.
+
+Metrics: VictoriaMetrics can take an instant snapshot while running
+(`curl http://victoriametrics:8428/snapshot/create` from a container on the same network, or
+expose port 8428). Snapshots are written under `/storage/snapshots` in the `vm-data` volume; see
+the [VictoriaMetrics backup docs](https://docs.victoriametrics.com/single-server-victoriametrics/#backups)
+for `vmbackup`. Losing metrics loses graph history only; inventory, alerts and settings are in
+the easy-nms database.
+
+Rotating the encryption key (the server must be stopped):
+
+```sh
+openssl rand -base64 32 > enc_key.new
+docker compose stop easy-nms
+docker compose run --rm -v "$PWD/enc_key.new:/run/secrets/enc_key_new:ro" easy-nms \
+  rotate-key --new-key-file /run/secrets/enc_key_new
+mv enc_key.txt enc_key.old && mv enc_key.new enc_key.txt
+docker compose up -d
+```
 
 ## Development
 

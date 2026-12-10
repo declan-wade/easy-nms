@@ -5,6 +5,14 @@
 #   open http://localhost:8080
 #
 # Keep enc_key.txt safe: SNMP credentials and notification URLs are encrypted with it.
+
+# Rotate container logs so they cannot fill the disk.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   easy-nms:
     image: ghcr.io/declan-wade/easy-nms:latest
@@ -18,13 +26,21 @@ services:
       # EASYNMS_POLL_INTERVAL: 60s
       # EASYNMS_TRUSTED_PROXIES: 172.16.0.0/12   # set when behind Caddy/Traefik/Nginx
       # EASYNMS_SECURE_COOKIES: "true"          # set when served over HTTPS
+      # EASYNMS_TRAP_COMMUNITIES: mycommunity    # only accept v1/v2c traps with these communities
+      # EASYNMS_BACKUP_INTERVAL: 24h             # database backups to /data/backups (0 disables)
       TZ: ${TZ:-UTC}
     secrets:
       - enc_key
     volumes:
       - easy-nms-data:/data
     depends_on:
-      - victoriametrics
+      victoriametrics:
+        condition: service_healthy
+    logging: *logging
+    deploy:
+      resources:
+        limits:
+          memory: 512M
 
   victoriametrics:
     image: victoriametrics/victoria-metrics:v1.158.0
@@ -35,6 +51,17 @@ services:
       - -httpListenAddr=:8428
     volumes:
       - vm-data:/storage
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8428/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *logging
+    deploy:
+      resources:
+        limits:
+          memory: 1G
     # Uncomment to let Grafana or other tools query VictoriaMetrics directly.
     # ports:
     #   - "8428:8428"
