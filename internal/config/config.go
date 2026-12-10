@@ -23,6 +23,15 @@ type Config struct {
 	LogLevel        string        // EASYNMS_LOG_LEVEL, default info
 	ProfilesDirUser string        // <DataDir>/profiles
 	PingEnabled     bool          // EASYNMS_PING, default true
+	TrapCommunities []string      // EASYNMS_TRAP_COMMUNITIES, comma separated; empty accepts any
+	TrapDropUnknown bool          // EASYNMS_TRAP_DROP_UNKNOWN, default false
+	TrapRate        int           // EASYNMS_TRAP_RATE, traps per source per minute, default 120; 0 disables
+	LogFormat       string        // EASYNMS_LOG_FORMAT, text or json, default text
+	BackupInterval  time.Duration // EASYNMS_BACKUP_INTERVAL, default 24h; 0 disables
+	BackupKeep      int           // EASYNMS_BACKUP_KEEP, default 7
+	EventDays       int           // EASYNMS_EVENT_RETENTION_DAYS, default 90
+	AlertDays       int           // EASYNMS_ALERT_RETENTION_DAYS, resolved alerts, default 365
+	AuditDays       int           // EASYNMS_AUDIT_RETENTION_DAYS, default 365
 }
 
 func Load() (*Config, error) {
@@ -51,6 +60,40 @@ func Load() (*Config, error) {
 				c.TrustedProxies = append(c.TrustedProxies, s)
 			}
 		}
+	}
+	if p := env("EASYNMS_TRAP_COMMUNITIES", ""); p != "" {
+		for _, s := range strings.Split(p, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				c.TrapCommunities = append(c.TrapCommunities, s)
+			}
+		}
+	}
+	c.TrapDropUnknown = envBool("EASYNMS_TRAP_DROP_UNKNOWN", false)
+	c.LogFormat = env("EASYNMS_LOG_FORMAT", "text")
+	if c.LogFormat != "text" && c.LogFormat != "json" {
+		return nil, fmt.Errorf("EASYNMS_LOG_FORMAT must be text or json")
+	}
+	if c.BackupInterval, err = envDur("EASYNMS_BACKUP_INTERVAL", 24*time.Hour); err != nil {
+		return nil, err
+	}
+	for _, n := range []struct {
+		key string
+		def int
+		dst *int
+	}{
+		{"EASYNMS_BACKUP_KEEP", 7, &c.BackupKeep},
+		{"EASYNMS_EVENT_RETENTION_DAYS", 90, &c.EventDays},
+		{"EASYNMS_ALERT_RETENTION_DAYS", 365, &c.AlertDays},
+		{"EASYNMS_AUDIT_RETENTION_DAYS", 365, &c.AuditDays},
+	} {
+		v, err := strconv.Atoi(env(n.key, strconv.Itoa(n.def)))
+		if err != nil || v < 1 {
+			return nil, fmt.Errorf("%s must be a positive integer", n.key)
+		}
+		*n.dst = v
+	}
+	if c.TrapRate, err = strconv.Atoi(env("EASYNMS_TRAP_RATE", "120")); err != nil || c.TrapRate < 0 {
+		return nil, fmt.Errorf("EASYNMS_TRAP_RATE must be 0 or a positive integer")
 	}
 	c.EncryptionKey = os.Getenv("ENCRYPTION_KEY")
 	if f := os.Getenv("ENCRYPTION_KEY_FILE"); f != "" {

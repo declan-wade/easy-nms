@@ -44,7 +44,7 @@ Open http://localhost:8080 and create the admin account. Then:
 Images are published to `ghcr.io/declan-wade/easy-nms` by CI: `edge` tracks `main`, and `latest`
 plus version tags are published from release tags. Until the first release is tagged, set the
 image in `compose.yaml` to `ghcr.io/declan-wade/easy-nms:edge` or build it yourself with
-`docker build -t ghcr.io/declan-wade/easy-nms:latest .`.
+`docker build -t ghcr.io/declan-wade/easy-nms:0.1 .`.
 
 Keep `enc_key.txt` safe and backed up. SNMP credentials, notification URLs and TOTP secrets are
 encrypted with it; without it they cannot be recovered.
@@ -62,11 +62,20 @@ All settings are environment variables. Most people only need the key.
 | `EASYNMS_POLL_WORKERS` | `256` | Concurrent polls. |
 | `EASYNMS_LISTEN` | `:8080` | HTTP listen address. |
 | `EASYNMS_TRAP_LISTEN` | `:162` | Trap listen address. Empty disables the receiver. |
+| `EASYNMS_TRAP_COMMUNITIES` | empty | Comma-separated v1/v2c communities to accept. Empty accepts any community. v3 traps are checked against the v3 credential sets. |
+| `EASYNMS_TRAP_DROP_UNKNOWN` | `false` | Drop traps from addresses that are not a known device instead of storing them as events. |
+| `EASYNMS_TRAP_RATE` | `120` | Traps accepted per source address per minute. `0` turns the limit off. |
 | `EASYNMS_PING` | `true` | ICMP latency checks. |
 | `EASYNMS_TRUSTED_PROXIES` | empty | Comma-separated CIDRs whose `X-Forwarded-For`/`-Proto` are trusted. |
 | `EASYNMS_SECURE_COOKIES` | `false` | Force the Secure cookie flag (set automatically when a trusted proxy reports HTTPS). |
 | `EASYNMS_DATA_DIR` | `/data` | Database, user profiles and the optional `config.yaml`. |
 | `EASYNMS_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
+| `EASYNMS_LOG_FORMAT` | `text` | `text` or `json`. |
+| `EASYNMS_BACKUP_INTERVAL` | `24h` | How often to write a database backup to `/data/backups`. `0` turns scheduled backups off. |
+| `EASYNMS_BACKUP_KEEP` | `7` | Scheduled backups to keep. |
+| `EASYNMS_EVENT_RETENTION_DAYS` | `90` | Days to keep events (including traps). |
+| `EASYNMS_ALERT_RETENTION_DAYS` | `365` | Days to keep resolved alerts. |
+| `EASYNMS_AUDIT_RETENTION_DAYS` | `365` | Days to keep audit log entries. |
 
 Metrics retention is set on the VictoriaMetrics container (`-retentionPeriod=1y` in the compose
 file).
@@ -148,15 +157,57 @@ easy-nms profile-check --walk FILE        show which profile matches a recorded 
 easy-nms profile-check --host H --community C
 easy-nms backup --out FILE                consistent SQLite snapshot (safe while running)
 easy-nms rotate-key --new-key-file FILE   re-encrypt all secrets with a new key (stop the server first)
+easy-nms reset-password --user NAME [--reset-totp]
+                                          set a new random password for a user and sign them out
 easy-nms healthcheck
 ```
 
 In Docker: `docker compose exec easy-nms /easy-nms backup --out /data/backup.db`.
 
+Locked out: `docker compose exec easy-nms /easy-nms reset-password --user admin` prints a new
+password. Add `--reset-totp` if the authenticator is lost too.
+
 ## Backups and upgrades
 
 Back up the `easy-nms-data` volume (or run `backup`) and `enc_key.txt`. Metrics live in the
 `vm-data` volume. Upgrades are a tag bump: database migrations run at start.
+
+easy-nms writes a database backup to `/data/backups` once a day and keeps the newest seven
+(`EASYNMS_BACKUP_INTERVAL`, `EASYNMS_BACKUP_KEEP`). Before applying a new database migration it
+also writes `pre-migration-<version>-<time>.db` there; these are never removed automatically.
+The backups live in the same volume as the database, so copy `/data/backups` somewhere else as
+part of your normal backups.
+
+Restore (the image has no shell, so the copy runs in a busybox container with the volume
+mounted; the volume is named `<folder>_easy-nms-data`, check with `docker volume ls`):
+
+```sh
+docker compose stop easy-nms
+docker compose cp easy-nms:/data/backups/easy-nms-20260101-030000.db ./restore.db   # or use your own copy
+docker run --rm -v easy-nms_easy-nms-data:/data -v "$PWD/restore.db:/restore.db:ro" busybox \
+  sh -c 'cp /restore.db /data/easy-nms.db && rm -f /data/easy-nms.db-wal /data/easy-nms.db-shm && chown 65532:65532 /data/easy-nms.db'
+docker compose start easy-nms
+```
+
+The restored database must be used with the same `enc_key.txt` it was created with.
+
+Metrics: VictoriaMetrics can take an instant snapshot while running
+(`curl http://victoriametrics:8428/snapshot/create` from a container on the same network, or
+expose port 8428). Snapshots are written under `/storage/snapshots` in the `vm-data` volume; see
+the [VictoriaMetrics backup docs](https://docs.victoriametrics.com/single-server-victoriametrics/#backups)
+for `vmbackup`. Losing metrics loses graph history only; inventory, alerts and settings are in
+the easy-nms database.
+
+Rotating the encryption key (the server must be stopped):
+
+```sh
+openssl rand -base64 32 > enc_key.new
+docker compose stop easy-nms
+docker compose run --rm -v "$PWD/enc_key.new:/run/secrets/enc_key_new:ro" easy-nms \
+  rotate-key --new-key-file /run/secrets/enc_key_new
+mv enc_key.txt enc_key.old && mv enc_key.new enc_key.txt
+docker compose up -d
+```
 
 ## Development
 
@@ -166,6 +217,11 @@ make dev                                                         # Go server on 
 cd web && npm install && npm run dev                             # UI with hot reload on :5173
 make test
 ```
+
+Releases: push a `vX.Y.Z` tag on `main`. CI tests it, publishes the image as `X.Y.Z`, `X.Y` and
+`latest` (amd64 and arm64, with SBOM and provenance), and creates a GitHub release with notes
+generated from the merged pull requests. Bump the image tag in `compose.yaml` when the minor
+version changes.
 
 Layout: `cmd/easy-nms` (entry point), `internal/` (snmpc, profile, poller, alert, trap, discovery,
 api, store, ...), `internal/profile/builtin/*.yaml` (device profiles), `web/` (React UI, embedded

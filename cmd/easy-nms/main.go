@@ -17,6 +17,7 @@ import (
 
 	"github.com/declan-wade/easy-nms/internal/alert"
 	"github.com/declan-wade/easy-nms/internal/api"
+	"github.com/declan-wade/easy-nms/internal/auth"
 	"github.com/declan-wade/easy-nms/internal/config"
 	"github.com/declan-wade/easy-nms/internal/confio"
 	"github.com/declan-wade/easy-nms/internal/discovery"
@@ -51,6 +52,8 @@ func main() {
 		err = backup(args)
 	case "rotate-key":
 		err = rotateKey(args)
+	case "reset-password":
+		err = resetPassword(args)
 	case "healthcheck":
 		err = healthcheck()
 	case "version":
@@ -76,14 +79,19 @@ Usage:
   easy-nms profile-check --host H --community C   same, against a live device (SNMP v2c)
   easy-nms backup --out FILE               write a consistent snapshot of the database
   easy-nms rotate-key --new-key-file FILE  re-encrypt all secrets with a new key (stop the server first)
+  easy-nms reset-password --user NAME [--reset-totp]
+                                           set a new random password for a user and sign them out
   easy-nms healthcheck                     exit 0 if the local server answers /healthz
   easy-nms version
 `)
 }
 
-func newLogger(level string) *slog.Logger {
+func newLogger(level, format string) *slog.Logger {
 	var l slog.Level
 	_ = l.UnmarshalText([]byte(level))
+	if format == "json" {
+		return slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: l}))
+	}
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: l}))
 }
 
@@ -115,7 +123,7 @@ func serve() error {
 	if err != nil {
 		return err
 	}
-	log := newLogger(cfg.LogLevel)
+	log := newLogger(cfg.LogLevel, cfg.LogFormat)
 	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
 		return fmt.Errorf("data dir: %w", err)
 	}
@@ -164,7 +172,9 @@ func serve() error {
 	disc := discovery.New(st, box, pl, bus, log)
 	var traps *trap.Receiver
 	if cfg.TrapListen != "" {
-		traps = trap.New(st, box, engine, log)
+		traps = trap.New(st, box, engine, log, trap.Options{
+			Communities: cfg.TrapCommunities, DropUnknown: cfg.TrapDropUnknown, RatePerMinute: cfg.TrapRate,
+		})
 		go traps.Run(ctx, cfg.TrapListen)
 	}
 
@@ -183,9 +193,10 @@ func serve() error {
 
 	go vm.Run(ctx)
 	go pl.Run(ctx)
-	go housekeeping(ctx, st, log)
+	go housekeeping(ctx, st, cfg, log)
 
-	hs := &http.Server{Addr: cfg.Listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	// No WriteTimeout: /api/events/stream is a long-lived server-sent events response.
+	hs := &http.Server{Addr: cfg.Listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute}
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -203,14 +214,31 @@ func serve() error {
 	return nil
 }
 
-// housekeeping prunes expired sessions and events older than 90 days.
-func housekeeping(ctx context.Context, st *store.Store, log *slog.Logger) {
+// housekeeping prunes expired sessions, old events, resolved alerts and audit entries, and
+// writes scheduled database backups.
+func housekeeping(ctx context.Context, st *store.Store, cfg *config.Config, log *slog.Logger) {
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
+	days := func(n int) int64 { return time.Now().Add(-time.Duration(n) * 24 * time.Hour).Unix() }
+	lastBackup := latestBackup(store.BackupDir(cfg.DataDir))
 	for {
 		_ = st.PruneSessions(ctx)
-		if err := st.PruneEvents(ctx, time.Now().Add(-90*24*time.Hour).Unix()); err != nil {
+		if err := st.PruneEvents(ctx, days(cfg.EventDays)); err != nil {
 			log.Warn("prune events", "err", err)
+		}
+		if err := st.PruneResolvedAlerts(ctx, days(cfg.AlertDays)); err != nil {
+			log.Warn("prune alerts", "err", err)
+		}
+		if err := st.PruneAudit(ctx, days(cfg.AuditDays)); err != nil {
+			log.Warn("prune audit", "err", err)
+		}
+		if cfg.BackupInterval > 0 && time.Since(lastBackup) >= cfg.BackupInterval {
+			if dest, err := st.BackupRotate(ctx, store.BackupDir(cfg.DataDir), cfg.BackupKeep, time.Now()); err != nil {
+				log.Error("scheduled backup failed", "err", err)
+			} else {
+				lastBackup = time.Now()
+				log.Info("scheduled backup written", "file", dest)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -218,6 +246,18 @@ func housekeeping(ctx context.Context, st *store.Store, log *slog.Logger) {
 		case <-t.C:
 		}
 	}
+}
+
+// latestBackup returns the modification time of the newest scheduled backup in dir, or zero.
+func latestBackup(dir string) time.Time {
+	files, _ := filepath.Glob(filepath.Join(dir, "easy-nms-*.db"))
+	var t time.Time
+	for _, f := range files {
+		if fi, err := os.Stat(f); err == nil && fi.ModTime().After(t) {
+			t = fi.ModTime()
+		}
+	}
+	return t
 }
 
 func profileCheck(args []string) error {
@@ -268,12 +308,16 @@ func backup(args []string) error {
 	fs := flag.NewFlagSet("backup", flag.ExitOnError)
 	out := fs.String("out", "", "destination file")
 	fs.Parse(args)
-	if *out == "" {
-		*out = fmt.Sprintf("easy-nms-backup-%s.db", time.Now().Format("20060102-150405"))
-	}
 	cfg, err := config.Load()
 	if err != nil {
 		return err
+	}
+	if *out == "" {
+		// The container's working directory is not writable; default to the backups folder.
+		if err := os.MkdirAll(store.BackupDir(cfg.DataDir), 0o750); err != nil {
+			return err
+		}
+		*out = filepath.Join(store.BackupDir(cfg.DataDir), fmt.Sprintf("manual-%s.db", time.Now().Format("20060102-150405")))
 	}
 	st, err := store.Open(cfg.DataDir)
 	if err != nil {
@@ -324,6 +368,58 @@ func rotateKey(args []string) error {
 		return err
 	}
 	fmt.Printf("re-encrypted %d secrets; update ENCRYPTION_KEY / ENCRYPTION_KEY_FILE to the new key before starting\n", n)
+	return nil
+}
+
+func resetPassword(args []string) error {
+	fs := flag.NewFlagSet("reset-password", flag.ExitOnError)
+	user := fs.String("user", "", "user name")
+	resetTOTP := fs.Bool("reset-totp", false, "also turn off TOTP for the user")
+	fs.Parse(args)
+	if *user == "" {
+		return errors.New("--user is required")
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	st, err := store.Open(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	u, err := st.GetUserByName(ctx, *user)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			users, _ := st.ListUsers(ctx)
+			names := make([]string, 0, len(users))
+			for _, x := range users {
+				names = append(names, x.Username)
+			}
+			return fmt.Errorf("no user %q (users: %s)", *user, strings.Join(names, ", "))
+		}
+		return err
+	}
+	pw := auth.RandomToken(15)
+	if u.PasswordHash, err = auth.HashPassword(pw); err != nil {
+		return err
+	}
+	if *resetTOTP {
+		u.TOTPSecret = ""
+	}
+	if err := st.UpdateUser(ctx, u); err != nil {
+		return err
+	}
+	if err := st.DeleteUserSessions(ctx, u.ID); err != nil {
+		return err
+	}
+	detail := "password reset from command line"
+	if *resetTOTP {
+		detail += ", TOTP turned off"
+	}
+	st.Audit(ctx, "cli", "user_updated", u.Username+": "+detail)
+	fmt.Printf("new password for %s: %s\nsign in and change it under Settings > Account\n", u.Username, pw)
 	return nil
 }
 

@@ -244,7 +244,15 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "database: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": s.Version})
+	// VictoriaMetrics being down is reported but does not fail the check: restarting easy-nms
+	// would not fix it, and alerts and traps keep working without it.
+	metricsStatus := "ok"
+	if s.VM != nil {
+		if err := s.VM.Ping(ctx); err != nil {
+			metricsStatus = "error: " + err.Error()
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": s.Version, "metrics": metricsStatus})
 }
 
 func (s *Server) meta(w http.ResponseWriter, r *http.Request) {
@@ -345,6 +353,9 @@ func newLoginLimiter() *loginLimiter { return &loginLimiter{fail: map[string][]t
 const loginWindow = 15 * time.Minute
 const loginMaxFails = 10
 
+// loginMaxTracked is how many addresses are kept before stale entries are swept.
+const loginMaxTracked = 1024
+
 func (l *loginLimiter) blocked(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -355,14 +366,30 @@ func (l *loginLimiter) blocked(ip string) bool {
 			keep = append(keep, t)
 		}
 	}
-	l.fail[ip] = keep
+	if len(keep) == 0 {
+		delete(l.fail, ip)
+	} else {
+		l.fail[ip] = keep
+	}
 	return len(keep) >= loginMaxFails
 }
 
 func (l *loginLimiter) failed(ip string) {
 	l.mu.Lock()
 	l.fail[ip] = append(l.fail[ip], time.Now())
+	if len(l.fail) > loginMaxTracked {
+		l.sweep(time.Now().Add(-loginWindow))
+	}
 	l.mu.Unlock()
+}
+
+// sweep drops addresses whose failures are all older than cut. Callers hold l.mu.
+func (l *loginLimiter) sweep(cut time.Time) {
+	for ip, ts := range l.fail {
+		if len(ts) == 0 || !ts[len(ts)-1].After(cut) {
+			delete(l.fail, ip)
+		}
+	}
 }
 
 func (l *loginLimiter) reset(ip string) {

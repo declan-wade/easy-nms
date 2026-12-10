@@ -508,6 +508,18 @@ func (s *Store) PruneEvents(ctx context.Context, before int64) error {
 	return err
 }
 
+// PruneResolvedAlerts deletes resolved alerts that were resolved before the cutoff.
+func (s *Store) PruneResolvedAlerts(ctx context.Context, before int64) error {
+	_, err := s.DB.ExecContext(ctx, `DELETE FROM alerts WHERE state='resolved' AND resolved_at>0 AND resolved_at<?`, before)
+	return err
+}
+
+// PruneAudit deletes audit entries older than the cutoff.
+func (s *Store) PruneAudit(ctx context.Context, before int64) error {
+	_, err := s.DB.ExecContext(ctx, `DELETE FROM audit WHERE ts<?`, before)
+	return err
+}
+
 func (s *Store) Audit(ctx context.Context, user, action, detail string) {
 	_, _ = s.DB.ExecContext(ctx, `INSERT INTO audit(ts,username,action,detail) VALUES(?,?,?,?)`, now(), user, action, detail)
 }
