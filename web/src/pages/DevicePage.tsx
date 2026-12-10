@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Pencil, RefreshCw, ScanSearch, Trash2 } from "lucide-react";
+import { Pencil, RefreshCw, ScanSearch, ScrollText, Trash2 } from "lucide-react";
 import { api, deviceName, type Alert, type Device, type Event, type Iface, type Latest, type Series } from "@/lib/api";
 import { useIsAdmin } from "@/lib/auth";
 import { ago, bps, bytes, dateTime, duration, ifOper, num, speed } from "@/lib/format";
@@ -56,7 +56,13 @@ export function DevicePage() {
           </span>
         }
         actions={
-          isAdmin && (
+          <>
+            <Link to={`/logs?device=${d.id}`}>
+              <Button variant="outline" size="sm" title="Syslog messages from this device">
+                <ScrollText size={14} /> Logs
+              </Button>
+            </Link>
+            {isAdmin && (
             <>
               <Button variant="outline" size="sm" onClick={() => api(`/devices/${d.id}/poll`, { method: "POST" })}>
                 <RefreshCw size={14} /> Poll now
@@ -80,7 +86,8 @@ export function DevicePage() {
                 <Trash2 size={14} />
               </Button>
             </>
-          )
+            )}
+          </>
         }
       />
       {d.last_error && <div className="mb-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/50 dark:text-red-300">Last poll failed: {d.last_error}</div>}

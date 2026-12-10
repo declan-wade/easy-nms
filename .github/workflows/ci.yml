@@ -12,6 +12,12 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      # For the VictoriaLogs integration test in internal/logs.
+      victorialogs:
+        image: victoriametrics/victoria-logs:v1.55.0
+        ports:
+          - 9428:9428
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -28,6 +34,8 @@ jobs:
         working-directory: web
         run: npm ci --no-audit --no-fund && npm run build
       - name: Go
+        env:
+          EASYNMS_TEST_VL_URL: http://127.0.0.1:9428
         run: |
           test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
           go vet ./...

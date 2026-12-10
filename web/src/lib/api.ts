@@ -199,3 +199,35 @@ export interface DiscoveryJob {
   started_at: number;
   finished_at: number;
 }
+
+export interface LogEntry {
+  time: string; // RFC 3339
+  msg: string;
+  severity: string;
+  level: number;
+  host: string; // source address
+  device_id: number; // 0 when the source is not a known device
+  device: string;
+  hostname: string; // hostname the sender wrote in the message
+  app: string;
+  fields: Record<string, string>;
+}
+
+export interface LogPage {
+  entries: LogEntry[];
+  limit: number;
+  more: boolean;
+}
+
+export interface LogHits {
+  step: number;
+  series: { value: string; points: [number, number][]; total: number }[];
+}
+
+export interface LogStatus {
+  enabled: boolean;
+  listen: string;
+  store_ok?: boolean;
+  receiver?: Record<string, number>;
+  store?: { healthy: boolean; written: number; buffered: number; dropped_buffer_full: number; last_error: string };
+}

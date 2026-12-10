@@ -21,10 +21,12 @@ import (
 	"github.com/declan-wade/easy-nms/internal/alert"
 	"github.com/declan-wade/easy-nms/internal/discovery"
 	"github.com/declan-wade/easy-nms/internal/events"
+	"github.com/declan-wade/easy-nms/internal/logs"
 	"github.com/declan-wade/easy-nms/internal/metrics"
 	"github.com/declan-wade/easy-nms/internal/poller"
 	"github.com/declan-wade/easy-nms/internal/secret"
 	"github.com/declan-wade/easy-nms/internal/store"
+	"github.com/declan-wade/easy-nms/internal/syslog"
 )
 
 type Deps struct {
@@ -42,6 +44,9 @@ type Deps struct {
 	SecureCookies  bool
 	Version        string
 	OnCredsChanged func()
+	Logs           *logs.Client     // VictoriaLogs (may be nil)
+	Syslog         *syslog.Receiver // nil when the syslog receiver is disabled
+	SyslogListen   string
 }
 
 type Server struct {
@@ -103,6 +108,9 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/alerts", s.listAlerts)
 			r.Get("/channels", s.listChannels)
 			r.Get("/events", s.listEvents)
+			r.Get("/logs", s.listLogs)
+			r.Get("/logs/hits", s.logHits)
+			r.Get("/logs/status", s.logStatus)
 			r.Get("/profiles", s.listProfiles)
 			r.Get("/profiles/{name}", s.getProfile)
 			r.Get("/tokens", s.listTokens)
@@ -252,7 +260,14 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 			metricsStatus = "error: " + err.Error()
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": s.Version, "metrics": metricsStatus})
+	logsStatus := "disabled"
+	if s.Logs != nil {
+		logsStatus = "ok"
+		if err := s.Logs.Ping(ctx); err != nil {
+			logsStatus = "error: " + err.Error()
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": s.Version, "metrics": metricsStatus, "logs": logsStatus})
 }
 
 func (s *Server) meta(w http.ResponseWriter, r *http.Request) {
@@ -262,10 +277,19 @@ func (s *Server) meta(w http.ResponseWriter, r *http.Request) {
 	if err := s.VM.Ping(ctx); err != nil {
 		vmErr = err.Error()
 	}
+	logsErr := ""
+	if s.Logs != nil {
+		if err := s.Logs.Ping(ctx); err != nil {
+			logsErr = err.Error()
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":        s.Version,
 		"metrics_ok":     vmErr == "",
 		"metrics_error":  vmErr,
+		"logs_enabled":   s.Logs != nil,
+		"logs_ok":        s.Logs != nil && logsErr == "",
+		"logs_error":     logsErr,
 		"auth_protocols": []string{"MD5", "SHA", "SHA224", "SHA256", "SHA384", "SHA512"},
 		"priv_protocols": []string{"DES", "AES", "AES192", "AES256", "AES192C", "AES256C"},
 		"ops":            alert.ValidOps,

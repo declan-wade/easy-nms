@@ -20,6 +20,9 @@ Status: early MVP. Built for small networks (the v1 target is under 50 devices p
   [Shoutrrr](https://containrrr.dev/shoutrrr/) (ntfy, Discord, Slack, Telegram, Gotify, Pushover,
   email, webhooks and more).
 - SNMP trap receiver (v2c and v3) on UDP 162; every trap is stored as an event.
+- Syslog receiver (UDP and TCP 514, RFC 5424 and RFC 3164) with a log explorer filtered by time
+  range, severity, device and text. Logs are stored in VictoriaLogs. See
+  [docs/syslog.md](docs/syslog.md), including setup for UniFi and TrueNAS.
 - Graphs from 1 hour to 1 year, stored in VictoriaMetrics. Grafana can read the same data.
 - Local accounts (admin/viewer), optional TOTP, API tokens, audit log.
 - Configuration export and import as YAML, and an optional `config.yaml` seed for config as code.
@@ -65,6 +68,12 @@ All settings are environment variables. Most people only need the key.
 | `EASYNMS_TRAP_COMMUNITIES` | empty | Comma-separated v1/v2c communities to accept. Empty accepts any community. v3 traps are checked against the v3 credential sets. |
 | `EASYNMS_TRAP_DROP_UNKNOWN` | `false` | Drop traps from addresses that are not a known device instead of storing them as events. |
 | `EASYNMS_TRAP_RATE` | `120` | Traps accepted per source address per minute. `0` turns the limit off. |
+| `EASYNMS_VL_URL` | `http://victorialogs:9428` | VictoriaLogs address (syslog storage). Empty turns syslog and the Logs page off. |
+| `EASYNMS_SYSLOG_LISTEN` | `:1514` | Syslog UDP and TCP listen address inside the container (published as 514). Empty disables the receiver. |
+| `EASYNMS_SYSLOG_ALLOW` | empty | Comma-separated networks or addresses allowed to send syslog. Empty accepts any source. |
+| `EASYNMS_SYSLOG_DROP_UNKNOWN` | `false` | Drop syslog from addresses that are not a known device. |
+| `EASYNMS_SYSLOG_RATE` | `6000` | Syslog messages accepted per source address per minute. `0` turns the limit off. |
+| `EASYNMS_SYSLOG_BUFFER_MB` | `32` | Memory for syslog messages waiting to be written to VictoriaLogs. |
 | `EASYNMS_PING` | `true` | ICMP latency checks. |
 | `EASYNMS_TRUSTED_PROXIES` | empty | Comma-separated CIDRs whose `X-Forwarded-For`/`-Proto` are trusted. |
 | `EASYNMS_SECURE_COOKIES` | `false` | Force the Secure cookie flag (set automatically when a trusted proxy reports HTTPS). |
@@ -80,6 +89,9 @@ All settings are environment variables. Most people only need the key.
 Metrics retention is set on the VictoriaMetrics container (`-retentionPeriod=1y` in the compose
 file).
 
+Syslog retention is set on the VictoriaLogs container (`-retentionPeriod=30d` and
+`-retention.maxDiskSpaceUsageBytes=10GiB` in the compose file).
+
 ### Networking notes
 
 - Polling uses outbound UDP 161 and works from the default bridge network.
@@ -91,6 +103,9 @@ file).
   arrive from the same address you added the device with. Docker's userland proxy or some NAT
   setups rewrite the source address; if traps show up as from an unknown device, use host
   networking for easy-nms or point the device at the host's address.
+- Syslog: publish `514:1514/udp` and `514:1514/tcp` (the compose file does). The receiver
+  listens on 1514 inside the container and matches messages to devices by source IP, with the
+  same NAT caveat as traps. Setup for UniFi and TrueNAS is in [docs/syslog.md](docs/syslog.md).
 - The container runs as a non-root user (65532) and binds port 162 inside the container. Docker
   allows unprivileged low ports in containers by default (`net.ipv4.ip_unprivileged_port_start=0`).
 - Named volumes are used in the compose file. If you switch to bind mounts, make the data
@@ -198,6 +213,10 @@ the [VictoriaMetrics backup docs](https://docs.victoriametrics.com/single-server
 for `vmbackup`. Losing metrics loses graph history only; inventory, alerts and settings are in
 the easy-nms database.
 
+Syslog: messages live in the `vl-data` volume. Losing it loses log history only. To back it up,
+stop the `victorialogs` service and copy the volume, or see the
+[VictoriaLogs backup docs](https://docs.victoriametrics.com/victorialogs/#backup-and-restore).
+
 Rotating the encryption key (the server must be stopped):
 
 ```sh
@@ -213,6 +232,7 @@ docker compose up -d
 
 ```sh
 docker run -d -p 8428:8428 victoriametrics/victoria-metrics   # metrics store
+docker run -d -p 9428:9428 victoriametrics/victoria-logs        # log store (syslog on :1514)
 make dev                                                         # Go server on :8080 (traps on :1162)
 cd web && npm install && npm run dev                             # UI with hot reload on :5173
 make test
