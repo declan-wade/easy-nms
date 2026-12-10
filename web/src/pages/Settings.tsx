@@ -1042,6 +1042,7 @@ function Account() {
   const [err, setErr] = useState<unknown>(null);
   const [enrol, setEnrol] = useState<{ secret: string; url: string } | null>(null);
   const [code, setCode] = useState("");
+  const [totpPw, setTotpPw] = useState("");
   return (
     <div className="space-y-5">
       <Card>
@@ -1080,12 +1081,21 @@ function Account() {
           {user?.totp_enabled ? (
             <>
               <p>TOTP is on for your account.</p>
+              <Field label="Current password" hint="Required to turn TOTP off">
+                <Input className="max-w-sm" type="password" value={totpPw} onChange={(e) => setTotpPw(e.target.value)} autoComplete="current-password" />
+              </Field>
               <Button
                 variant="outline"
                 onClick={async () => {
                   if (!confirm("Turn off TOTP?")) return;
-                  await api("/me/totp", { method: "DELETE" });
-                  refresh();
+                  setErr(null);
+                  try {
+                    await api("/me/totp", { method: "DELETE", body: { password: totpPw } });
+                    setTotpPw("");
+                    refresh();
+                  } catch (e) {
+                    setErr(e);
+                  }
                 }}
               >
                 Turn off
@@ -1117,9 +1127,25 @@ function Account() {
               </div>
             </>
           ) : (
-            <Button variant="outline" onClick={async () => setEnrol(await api("/me/totp", { method: "POST" }))}>
-              Set up TOTP
-            </Button>
+            <>
+              <Field label="Current password" hint="Required to set up TOTP">
+                <Input className="max-w-sm" type="password" value={totpPw} onChange={(e) => setTotpPw(e.target.value)} autoComplete="current-password" />
+              </Field>
+              <Button
+                variant="outline"
+                onClick={async () => {
+                  setErr(null);
+                  try {
+                    setEnrol(await api("/me/totp", { method: "POST", body: { password: totpPw } }));
+                    setTotpPw("");
+                  } catch (e) {
+                    setErr(e);
+                  }
+                }}
+              >
+                Set up TOTP
+              </Button>
+            </>
           )}
         </CardBody>
       </Card>

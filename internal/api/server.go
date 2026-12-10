@@ -345,6 +345,9 @@ func newLoginLimiter() *loginLimiter { return &loginLimiter{fail: map[string][]t
 const loginWindow = 15 * time.Minute
 const loginMaxFails = 10
 
+// loginMaxTracked is how many addresses are kept before stale entries are swept.
+const loginMaxTracked = 1024
+
 func (l *loginLimiter) blocked(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -355,14 +358,30 @@ func (l *loginLimiter) blocked(ip string) bool {
 			keep = append(keep, t)
 		}
 	}
-	l.fail[ip] = keep
+	if len(keep) == 0 {
+		delete(l.fail, ip)
+	} else {
+		l.fail[ip] = keep
+	}
 	return len(keep) >= loginMaxFails
 }
 
 func (l *loginLimiter) failed(ip string) {
 	l.mu.Lock()
 	l.fail[ip] = append(l.fail[ip], time.Now())
+	if len(l.fail) > loginMaxTracked {
+		l.sweep(time.Now().Add(-loginWindow))
+	}
 	l.mu.Unlock()
+}
+
+// sweep drops addresses whose failures are all older than cut. Callers hold l.mu.
+func (l *loginLimiter) sweep(cut time.Time) {
+	for ip, ts := range l.fail {
+		if len(ts) == 0 || !ts[len(ts)-1].After(cut) {
+			delete(l.fail, ip)
+		}
+	}
 }
 
 func (l *loginLimiter) reset(ip string) {

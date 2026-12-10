@@ -62,6 +62,9 @@ All settings are environment variables. Most people only need the key.
 | `EASYNMS_POLL_WORKERS` | `256` | Concurrent polls. |
 | `EASYNMS_LISTEN` | `:8080` | HTTP listen address. |
 | `EASYNMS_TRAP_LISTEN` | `:162` | Trap listen address. Empty disables the receiver. |
+| `EASYNMS_TRAP_COMMUNITIES` | empty | Comma-separated v1/v2c communities to accept. Empty accepts any community. v3 traps are checked against the v3 credential sets. |
+| `EASYNMS_TRAP_DROP_UNKNOWN` | `false` | Drop traps from addresses that are not a known device instead of storing them as events. |
+| `EASYNMS_TRAP_RATE` | `120` | Traps accepted per source address per minute. `0` turns the limit off. |
 | `EASYNMS_PING` | `true` | ICMP latency checks. |
 | `EASYNMS_TRUSTED_PROXIES` | empty | Comma-separated CIDRs whose `X-Forwarded-For`/`-Proto` are trusted. |
 | `EASYNMS_SECURE_COOKIES` | `false` | Force the Secure cookie flag (set automatically when a trusted proxy reports HTTPS). |
@@ -148,10 +151,15 @@ easy-nms profile-check --walk FILE        show which profile matches a recorded 
 easy-nms profile-check --host H --community C
 easy-nms backup --out FILE                consistent SQLite snapshot (safe while running)
 easy-nms rotate-key --new-key-file FILE   re-encrypt all secrets with a new key (stop the server first)
+easy-nms reset-password --user NAME [--reset-totp]
+                                          set a new random password for a user and sign them out
 easy-nms healthcheck
 ```
 
 In Docker: `docker compose exec easy-nms /easy-nms backup --out /data/backup.db`.
+
+Locked out: `docker compose exec easy-nms /easy-nms reset-password --user admin` prints a new
+password. Add `--reset-totp` if the authenticator is lost too.
 
 ## Backups and upgrades
 

@@ -255,9 +255,38 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	s.startSession(w, r, u)
 }
 
+// reauth checks the current password sent with a sensitive account change.
+func (s *Server) reauth(w http.ResponseWriter, r *http.Request, u *store.User) bool {
+	var req struct {
+		Password string `json:"password"`
+	}
+	if !decode(w, r, &req) {
+		return false
+	}
+	ip := ipOf(r)
+	if s.limiter.blocked(ip) {
+		writeErr(w, http.StatusTooManyRequests, "too many failed attempts; try again later")
+		return false
+	}
+	if !auth.CheckPassword(u.PasswordHash, req.Password) {
+		s.limiter.failed(ip)
+		writeErr(w, http.StatusBadRequest, "current password is wrong")
+		return false
+	}
+	return true
+}
+
 // totpBegin stores a pending secret and returns it for the authenticator app.
 func (s *Server) totpBegin(w http.ResponseWriter, r *http.Request) {
 	u := userOf(r)
+	if u.TOTPEnabled {
+		// Starting again would replace the active secret and turn TOTP off until confirmed.
+		writeErr(w, http.StatusConflict, "TOTP is already on; turn it off first")
+		return
+	}
+	if !s.reauth(w, r, u) {
+		return
+	}
 	sec := auth.NewTOTPSecret()
 	sealed, err := s.Box.Seal(sec)
 	if err != nil {
@@ -301,6 +330,9 @@ func (s *Server) totpConfirm(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) totpDisable(w http.ResponseWriter, r *http.Request) {
 	u := userOf(r)
+	if !s.reauth(w, r, u) {
+		return
+	}
 	u.TOTPSecret = ""
 	if err := s.Store.UpdateUser(r.Context(), u); err != nil {
 		s.storeErr(w, err)

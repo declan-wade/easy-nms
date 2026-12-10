@@ -17,6 +17,7 @@ import (
 
 	"github.com/declan-wade/easy-nms/internal/alert"
 	"github.com/declan-wade/easy-nms/internal/api"
+	"github.com/declan-wade/easy-nms/internal/auth"
 	"github.com/declan-wade/easy-nms/internal/config"
 	"github.com/declan-wade/easy-nms/internal/confio"
 	"github.com/declan-wade/easy-nms/internal/discovery"
@@ -51,6 +52,8 @@ func main() {
 		err = backup(args)
 	case "rotate-key":
 		err = rotateKey(args)
+	case "reset-password":
+		err = resetPassword(args)
 	case "healthcheck":
 		err = healthcheck()
 	case "version":
@@ -76,6 +79,8 @@ Usage:
   easy-nms profile-check --host H --community C   same, against a live device (SNMP v2c)
   easy-nms backup --out FILE               write a consistent snapshot of the database
   easy-nms rotate-key --new-key-file FILE  re-encrypt all secrets with a new key (stop the server first)
+  easy-nms reset-password --user NAME [--reset-totp]
+                                           set a new random password for a user and sign them out
   easy-nms healthcheck                     exit 0 if the local server answers /healthz
   easy-nms version
 `)
@@ -164,7 +169,9 @@ func serve() error {
 	disc := discovery.New(st, box, pl, bus, log)
 	var traps *trap.Receiver
 	if cfg.TrapListen != "" {
-		traps = trap.New(st, box, engine, log)
+		traps = trap.New(st, box, engine, log, trap.Options{
+			Communities: cfg.TrapCommunities, DropUnknown: cfg.TrapDropUnknown, RatePerMinute: cfg.TrapRate,
+		})
 		go traps.Run(ctx, cfg.TrapListen)
 	}
 
@@ -185,7 +192,8 @@ func serve() error {
 	go pl.Run(ctx)
 	go housekeeping(ctx, st, log)
 
-	hs := &http.Server{Addr: cfg.Listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	// No WriteTimeout: /api/events/stream is a long-lived server-sent events response.
+	hs := &http.Server{Addr: cfg.Listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute}
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -324,6 +332,58 @@ func rotateKey(args []string) error {
 		return err
 	}
 	fmt.Printf("re-encrypted %d secrets; update ENCRYPTION_KEY / ENCRYPTION_KEY_FILE to the new key before starting\n", n)
+	return nil
+}
+
+func resetPassword(args []string) error {
+	fs := flag.NewFlagSet("reset-password", flag.ExitOnError)
+	user := fs.String("user", "", "user name")
+	resetTOTP := fs.Bool("reset-totp", false, "also turn off TOTP for the user")
+	fs.Parse(args)
+	if *user == "" {
+		return errors.New("--user is required")
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	st, err := store.Open(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	u, err := st.GetUserByName(ctx, *user)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			users, _ := st.ListUsers(ctx)
+			names := make([]string, 0, len(users))
+			for _, x := range users {
+				names = append(names, x.Username)
+			}
+			return fmt.Errorf("no user %q (users: %s)", *user, strings.Join(names, ", "))
+		}
+		return err
+	}
+	pw := auth.RandomToken(15)
+	if u.PasswordHash, err = auth.HashPassword(pw); err != nil {
+		return err
+	}
+	if *resetTOTP {
+		u.TOTPSecret = ""
+	}
+	if err := st.UpdateUser(ctx, u); err != nil {
+		return err
+	}
+	if err := st.DeleteUserSessions(ctx, u.ID); err != nil {
+		return err
+	}
+	detail := "password reset from command line"
+	if *resetTOTP {
+		detail += ", TOTP turned off"
+	}
+	st.Audit(ctx, "cli", "user_updated", u.Username+": "+detail)
+	fmt.Printf("new password for %s: %s\nsign in and change it under Settings > Account\n", u.Username, pw)
 	return nil
 }
 

@@ -28,12 +28,63 @@ type Receiver struct {
 	alerts *alert.Engine
 	log    *slog.Logger
 
+	opts Options
+
 	mu sync.Mutex
 	tl *gosnmp.TrapListener
+
+	// Per-source rate limiting, counted in fixed one-minute windows.
+	rmu         sync.Mutex
+	window      time.Time
+	counts      map[string]int
+	dropped     int
+	communities map[string]bool
 }
 
-func New(st *store.Store, box *secret.Box, alerts *alert.Engine, log *slog.Logger) *Receiver {
-	return &Receiver{st: st, box: box, alerts: alerts, log: log}
+// Options controls which traps are accepted.
+type Options struct {
+	// Communities lists the v1/v2c communities to accept. Empty accepts any community.
+	Communities []string
+	// DropUnknown discards traps whose source address is not a known device.
+	DropUnknown bool
+	// RatePerMinute caps traps accepted from one source address per minute. 0 disables the cap.
+	RatePerMinute int
+}
+
+func New(st *store.Store, box *secret.Box, alerts *alert.Engine, log *slog.Logger, opts Options) *Receiver {
+	r := &Receiver{st: st, box: box, alerts: alerts, log: log, opts: opts, counts: map[string]int{}}
+	if len(opts.Communities) > 0 {
+		r.communities = map[string]bool{}
+		for _, c := range opts.Communities {
+			r.communities[c] = true
+		}
+	} else {
+		log.Warn("trap receiver accepts v1/v2c traps with any community; set EASYNMS_TRAP_COMMUNITIES to restrict it")
+	}
+	return r
+}
+
+// allow applies the per-source rate limit. It returns false when the trap should be dropped.
+func (r *Receiver) allow(host string, now time.Time) bool {
+	if r.opts.RatePerMinute <= 0 {
+		return true
+	}
+	r.rmu.Lock()
+	defer r.rmu.Unlock()
+	if now.Sub(r.window) >= time.Minute {
+		if r.dropped > 0 {
+			r.log.Warn("traps dropped by rate limit", "count", r.dropped, "limit_per_minute", r.opts.RatePerMinute)
+		}
+		r.window = now
+		r.counts = map[string]int{}
+		r.dropped = 0
+	}
+	r.counts[host]++
+	if r.counts[host] > r.opts.RatePerMinute {
+		r.dropped++
+		return false
+	}
+	return true
 }
 
 // securityTable builds the v3 USM table from every v3 credential set, keyed by user name.
@@ -108,6 +159,14 @@ func (r *Receiver) Reload(ctx context.Context) {
 
 func (r *Receiver) handle(p *gosnmp.SnmpPacket, addr *net.UDPAddr) {
 	ctx := context.Background()
+	host := addr.IP.String()
+	if p.Version != gosnmp.Version3 && r.communities != nil && !r.communities[p.Community] {
+		r.log.Debug("trap dropped: community not accepted", "source", host)
+		return
+	}
+	if !r.allow(host, time.Now()) {
+		return
+	}
 	t := &alert.Trap{TS: time.Now(), Varbinds: map[string]string{}}
 	for _, v := range p.Variables {
 		oid := snmpc.NormOID(v.Name)
@@ -121,10 +180,13 @@ func (r *Receiver) handle(p *gosnmp.SnmpPacket, addr *net.UDPAddr) {
 	if p.Version == gosnmp.Version1 {
 		t.TrapOID = snmpc.NormOID(p.Enterprise)
 	}
-	host := addr.IP.String()
 	if d, err := r.st.GetDeviceByHost(ctx, host); err == nil {
 		t.Device = d
 	} else {
+		if r.opts.DropUnknown {
+			r.log.Debug("trap dropped: unknown source", "source", host)
+			return
+		}
 		t.Varbinds["source"] = host
 	}
 	r.alerts.HandleTrap(ctx, t)

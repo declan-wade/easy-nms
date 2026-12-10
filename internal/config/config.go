@@ -23,6 +23,9 @@ type Config struct {
 	LogLevel        string        // EASYNMS_LOG_LEVEL, default info
 	ProfilesDirUser string        // <DataDir>/profiles
 	PingEnabled     bool          // EASYNMS_PING, default true
+	TrapCommunities []string      // EASYNMS_TRAP_COMMUNITIES, comma separated; empty accepts any
+	TrapDropUnknown bool          // EASYNMS_TRAP_DROP_UNKNOWN, default false
+	TrapRate        int           // EASYNMS_TRAP_RATE, traps per source per minute, default 120; 0 disables
 }
 
 func Load() (*Config, error) {
@@ -51,6 +54,17 @@ func Load() (*Config, error) {
 				c.TrustedProxies = append(c.TrustedProxies, s)
 			}
 		}
+	}
+	if p := env("EASYNMS_TRAP_COMMUNITIES", ""); p != "" {
+		for _, s := range strings.Split(p, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				c.TrapCommunities = append(c.TrapCommunities, s)
+			}
+		}
+	}
+	c.TrapDropUnknown = envBool("EASYNMS_TRAP_DROP_UNKNOWN", false)
+	if c.TrapRate, err = strconv.Atoi(env("EASYNMS_TRAP_RATE", "120")); err != nil || c.TrapRate < 0 {
+		return nil, fmt.Errorf("EASYNMS_TRAP_RATE must be 0 or a positive integer")
 	}
 	c.EncryptionKey = os.Getenv("ENCRYPTION_KEY")
 	if f := os.Getenv("ENCRYPTION_KEY_FILE"); f != "" {
